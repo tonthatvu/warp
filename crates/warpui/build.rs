@@ -80,6 +80,41 @@ fn compile_metal_shaders() {
     println!("cargo:rerun-if-changed={header_path}");
     println!("cargo:rerun-if-changed={metal_path}");
 
+    // Check whether the Metal toolchain is available. Some dev machines (or CI)
+    // may not have the Metal toolchain installed, in which case invoking `xcrun
+    // metal` will fail and cause the build script to panic. In that situation we
+    // prefer to skip shader compilation so the rest of the crate can build.
+    match Command::new("xcrun").args(["metal", "-v"]).output() {
+        Ok(output) => {
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                println!(
+                    "cargo:warning=Metal toolchain unavailable; skipping shader compilation: {}",
+                    stderr.lines().next().unwrap_or("")
+                );
+                // Create an empty placeholder so downstream `include_bytes!` calls
+                // don't fail at compile time, and emit a cfg that allows the
+                // renderer to detect this situation.
+                let placeholder = out_path.join("shaders.metallib");
+                std::fs::write(&placeholder, b"")
+                    .expect("failed to write placeholder shaders.metallib");
+                println!("cargo:rustc-cfg=skip_metal_shaders");
+                return;
+            }
+        }
+        Err(err) => {
+            println!(
+                "cargo:warning=Failed to detect Metal toolchain (xcrun metal); skipping shader compilation: {}",
+                err
+            );
+            let placeholder = out_path.join("shaders.metallib");
+            std::fs::write(&placeholder, b"")
+                .expect("failed to write placeholder shaders.metallib");
+            println!("cargo:rustc-cfg=skip_metal_shaders");
+            return;
+        }
+    }
+
     let mut compile_args = vec!["-sdk", "macosx", "metal", "-c", metal_path, "-o", air_path];
     if cfg!(feature = "enable-metal-frame-capture") {
         compile_args.push("-frecord-sources");

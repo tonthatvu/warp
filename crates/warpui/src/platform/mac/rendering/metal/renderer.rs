@@ -31,7 +31,14 @@ use std::{fs::File, mem, sync::Once};
 use std::{io::Write, os::raw::c_void};
 use warpui_core::scene::GlyphKey;
 
+#[cfg(not(skip_metal_shaders))]
 const METAL_LIB_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
+
+#[cfg(skip_metal_shaders)]
+// When the Metal toolchain is unavailable we include an empty placeholder so
+// the crate still compiles. The renderer must handle the case where the
+// library is empty at runtime.
+const METAL_LIB_BYTES: &[u8] = &[];
 static WRITE_LIB_TO_FILE: Once = Once::new();
 
 /// A structure to help manage a single rendering pass.
@@ -127,7 +134,9 @@ struct Resources {
 /// A structure that manages rendering scenes using a particular hardware
 /// device.
 pub struct Renderer {
-    resources: Resources,
+    // `resources` is optional so the renderer can be instantiated on machines
+    // that lack the Metal toolchain. When `None`, rendering calls are no-ops.
+    resources: Option<Resources>,
     command_queue: metal::CommandQueue,
 }
 
@@ -137,6 +146,19 @@ impl Renderer {
         color_pixel_format: metal::MTLPixelFormat,
         glyph_config: rendering::GlyphConfig,
     ) -> Self {
+        // If we don't have compiled Metal shaders available, instantiate a
+        // disabled renderer. This allows the app to run on machines without
+        // the Metal toolchain (useful for CI or contributors on headless
+        // machines).
+        if METAL_LIB_BYTES.is_empty() {
+            log::warn!("Metal shaders are unavailable at runtime; renderer disabled.");
+            let command_queue = device.new_command_queue();
+            return Self {
+                resources: None,
+                command_queue,
+            };
+        }
+
         let library = if cfg!(feature = "enable-metal-frame-capture") {
             let temp_lib_path = std::env::temp_dir().join("shaders.metallib");
             WRITE_LIB_TO_FILE.call_once(|| {
@@ -197,7 +219,7 @@ impl Renderer {
         let glyph_cache = GlyphCache::new(glyph_config);
 
         Self {
-            resources: Resources {
+            resources: Some(Resources {
                 draw_rects_pipeline_state,
                 draw_images_pipeline_state,
                 draw_glyphs_pipeline_state,
@@ -205,7 +227,7 @@ impl Renderer {
                 quad_indices,
                 glyph_cache,
                 texture_cache: TextureCache::new(),
-            },
+            }),
             command_queue: device.new_command_queue(),
         }
     }
@@ -240,15 +262,29 @@ impl Renderer {
         ctx: &MetalDrawContext,
         should_capture: bool,
     ) -> Option<CapturedFrame> {
-        self.resources
-            .glyph_cache
-            .update_config(&scene.rendering_config().glyphs);
+        // If resources are unavailable (e.g. Metal shaders not compiled), skip
+        // rendering and return early. This allows the app to run without a
+        // Metal toolchain while avoiding panics.
+        if let Some(resources) = self.resources.as_mut() {
+            resources
+                .glyph_cache
+                .update_config(&scene.rendering_config().glyphs);
 
-        let render_pass = RenderPass::new(&mut self.command_queue, ctx.drawable);
+            let render_pass = RenderPass::new(&mut self.command_queue, ctx.drawable);
 
-        Frame::new(scene, render_pass.encoder, &mut self.resources, ctx).draw();
+            Frame::new(scene, render_pass.encoder, resources, ctx).draw();
 
-        render_pass.finish_with_capture(ctx.drawable_size, should_capture)
+            render_pass.finish_with_capture(ctx.drawable_size, should_capture)
+        } else {
+            // No Metal resources: commit a no-op command buffer to present the
+            // drawable so the UI doesn't freeze. If presenting fails, ignore
+            // the error — we can't render without shaders.
+            let buffer = self.command_queue.new_command_buffer();
+            // Safe to call present_drawable even if we didn't encode any commands.
+            buffer.present_drawable(ctx.drawable);
+            buffer.commit();
+            None
+        }
     }
 }
 

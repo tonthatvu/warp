@@ -20,7 +20,10 @@ OS_TYPE="$(uname -s)"
 
 FEATURES="gui"
 
-./script/install_channel_config || echo "Skipping internal channel config installation (no repo access)."
+# The internal channel config installer has been removed from the repository.
+# If you need to use an internal channel, install `warp-channel-config` manually
+# and make it available on PATH. See app/src/bin/channel_config.rs for runtime
+# behavior when the generator is not present.
 
 # If warp_channel_config is on PATH, build the Local channel binary; otherwise build the OSS channel.
 if command -v warp-channel-config &>/dev/null; then
